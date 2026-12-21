@@ -167,18 +167,6 @@ export function detectSystemSpecs(): Partial<SystemSpecs> {
     });
   }
 
-  // If we only resolved 1 GPU but it's an integrated GPU on a generic PC, there is often a discrete
-  // companion card that is currently sleeping or inactive in the web browser's driver focus.
-  if (parsedGpus.length === 1 && parsedGpus[0].gpuClass === "integrated" && specs.os !== "macos") {
-    parsedGpus.push({
-      name: "NVIDIA GeForce RTX Companion (Sleeping or Power Saving)",
-      vram: 8,
-      gpuClass: "nvidia",
-      isActive: false,
-      type: "discrete",
-    });
-  }
-
   // Keep Apple as unified
   if (parsedGpus.length === 0) {
     parsedGpus.push({
@@ -308,7 +296,7 @@ export function evaluateModelCompatibility(
       result.estimatedTps = Math.round(Math.max(4, 18 * (ratio / 100)));
       result.memoryMessage = `${ratio}% fits in Apple Unified Memory, remaining swaps to system disk.`;
       result.suitabilityScore = 3;
-      result.badgeColor = "bg-yellow-100 text-yellow-800 border-yellow-250 dark:bg-yellow-950 dark:text-yellow-300 dark:border-yellow-900";
+      result.badgeColor = "bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-950 dark:text-yellow-300 dark:border-yellow-900";
     } else {
       result.status = "out_of_memory";
       result.offloadPercentage = 0;
@@ -317,11 +305,9 @@ export function evaluateModelCompatibility(
       result.suitabilityScore = 1;
       result.badgeColor = "bg-red-100 text-red-800 border-red-200 dark:bg-red-950 dark:text-red-300 dark:border-red-900";
     }
-    return result as CompatibilityResult;
-  }
-
-  // Windows / Linux dedicated GPUs
-  const fitsFullGpu = userVram >= format.vramRequiredGb;
+  } else {
+    // Windows / Linux dedicated GPUs
+    const fitsFullGpu = userVram >= format.vramRequiredGb;
 
   if (fitsFullGpu) {
     result.status = "full_gpu";
@@ -343,7 +329,7 @@ export function evaluateModelCompatibility(
     result.estimatedTps = Math.round(Math.max(15, baseTps - (format.fileSizeGb * 0.45)));
     result.memoryMessage = `Perfect fit! Loads fully in dedicated GPU VRAM (${format.fileSizeGb.toFixed(1)} GB).`;
     result.suitabilityScore = 5;
-    result.badgeColor = "bg-emerald-100 text-emerald-800 border-emerald-250 dark:bg-emerald-950 dark:text-emerald-300 dark:border-emerald-900";
+    result.badgeColor = "bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950 dark:text-emerald-300 dark:border-emerald-900";
   } else {
     // Check if we can do partial GPU offload or if we are CPU fallback
     const totalMemoryAvailable = userVram + userRam;
@@ -362,7 +348,7 @@ export function evaluateModelCompatibility(
         result.estimatedTps = Math.round(cpuSpeed + ((gpuSpeed - cpuSpeed) * (offloadedRatio / 100) * 0.5));
         result.memoryMessage = `${offloadedRatio}% loaded into GPU VRAM, remainder falls back to system RAM.`;
         result.suitabilityScore = 4;
-        result.badgeColor = "bg-sky-100 text-sky-850 border-sky-200 dark:bg-sky-950 dark:text-sky-300 dark:border-sky-900";
+        result.badgeColor = "bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950 dark:text-sky-300 dark:border-sky-900";
       } else {
         // CPU Only
         result.status = "cpu_only";
@@ -378,7 +364,7 @@ export function evaluateModelCompatibility(
         result.estimatedTps = parseFloat((Math.max(0.5, cpuSpeed / (format.fileSizeGb / 4))).toFixed(1)) as any;
         result.memoryMessage = `Runs entirely on your CPU because GPU VRAM is insufficient. Operation will be sluggish.`;
         result.suitabilityScore = 2;
-        result.badgeColor = "bg-amber-100 text-amber-850 border-amber-200 dark:bg-amber-950 dark:text-amber-300 dark:border-amber-900";
+        result.badgeColor = "bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950 dark:text-amber-300 dark:border-amber-900";
       }
     } else {
       // Out of memory completly
@@ -387,8 +373,9 @@ export function evaluateModelCompatibility(
       result.estimatedTps = 0;
       result.memoryMessage = `Out of Memory. Model requires ~${format.ramRequiredGb} GB available memory, you only have ${userRam} GB RAM.`;
       result.suitabilityScore = 1;
-      result.badgeColor = "bg-rose-100 text-rose-800 border-rose-250 dark:bg-rose-950 dark:text-rose-300 dark:border-rose-900";
+      result.badgeColor = "bg-rose-100 text-rose-800 border-rose-200 dark:bg-rose-950 dark:text-rose-300 dark:border-rose-900";
     }
+  }
   }
 
   // Populate Point 3 & Point 4 user-friendly indicators before returning
@@ -417,8 +404,12 @@ export function evaluateModelCompatibility(
 
   // Hosting Tier assigning (Point 3)
   if (result.status === "full_gpu") {
-    result.hostingTierName = "Tier 3: Infinite Velocity (100% GPU)";
-    result.hostingTierDesc = "Runs entirely on your computer's high-speed graphics chip for maximum on-device speed.";
+    result.hostingTierName = specs.gpuClass === "apple_unified"
+      ? "Tier 3: Infinite Velocity (Unified Memory)"
+      : "Tier 3: Infinite Velocity (100% GPU)";
+    result.hostingTierDesc = specs.gpuClass === "apple_unified"
+      ? "Runs entirely inside your Mac's high-bandwidth Apple Unified Memory for maximum on-device speed."
+      : "Runs entirely on your computer's high-speed graphics chip for maximum on-device speed.";
   } else if (result.status === "hybrid") {
     const isHigh = (result.offloadPercentage || 0) >= 70;
     result.hostingTierName = isHigh 

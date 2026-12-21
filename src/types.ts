@@ -62,3 +62,71 @@ export interface CompatibilityResult {
   speedPaceSymbol?: string;
   speedPaceDesc?: string;
 }
+
+export interface HardwarePreset {
+  id: string;
+  name: string;
+  badge: string;
+  description: string;
+  specs: SystemSpecs;
+}
+
+export interface GPUFormSpec extends Omit<GPUSpec, "vram"> {
+  vram: number | "";
+}
+
+export interface SpecsFormState extends Omit<SystemSpecs, "ram" | "vram" | "gpus"> {
+  ram: number | "";
+  vram: number | "";
+  gpus?: GPUFormSpec[];
+}
+
+export interface AnalyticsRequestLog {
+  id: string;
+  timestamp: number;
+  endpoint: string;
+  ip: string;
+  status: number;
+}
+
+export interface AnalyticsData {
+  totalRequests: number;
+  requestsByEndpoint: Record<string, number>;
+  requestLogs: AnalyticsRequestLog[];
+  rateLimitMax: number;
+  rateLimitWindowSeconds: number;
+  adminActionsEnabled?: boolean;
+  requiresAdminToken?: boolean;
+  isEphemeralStorage?: boolean;
+  logsRestricted?: boolean;
+}
+
+export interface AnalyzedCustomModel {
+  name: string;
+  creator: string;
+  parameterSize: number;
+  quantBits: number;
+  useCase: ModelDef["type"];
+  explanation: string;
+  popularCommand: string;
+  source?: "huggingface" | "heuristic";
+}
+
+export interface FitStatusDetails {
+  label: "Perfect" | "Good" | "Marginal" | "Incompatible";
+  colorClass: string;
+}
+
+export interface EvaluatedModelRow {
+  model: ModelDef;
+  format: ModelFormat;
+  result: CompatibilityResult;
+  fitLabel: FitStatusDetails["label"];
+  fitDetails: FitStatusDetails;
+  formattedDownloads?: string;
+}
+
+export interface BackendRecommendation {
+  name: string;
+  description: string;
+}

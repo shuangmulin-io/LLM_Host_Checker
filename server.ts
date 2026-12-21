@@ -1,145 +1,331 @@
 import express from "express";
 import path from "path";
 import os from "os";
-import { createServer as createViteServer } from "vite";
+import crypto from "crypto";
 import dotenv from "dotenv";
-import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
 
 dotenv.config();
 
 const app = express();
-app.set("trust proxy", true);
-app.use(express.json({ limit: "1mb" }));
+app.disable("x-powered-by");
 
 const PORT = 3000;
+const IS_SERVERLESS = Boolean(process.env.VERCEL);
+const IS_PROD = process.env.NODE_ENV === "production" || IS_SERVERLESS;
+const ANALYTICS_ADMIN_TOKEN = (process.env.ANALYTICS_ADMIN_TOKEN || "").trim();
+const RATE_LIMIT_HMAC_KEY =
+  (process.env.RATE_LIMIT_SALT || "").trim() || crypto.randomBytes(32).toString("hex");
 
-// Rate Limiting & Token Usage Analytics Persistent Store
-const ANALYTICS_FILE = path.join(process.cwd(), "rate-limit-analytics.json");
+if (IS_SERVERLESS || process.env.TRUST_PROXY === "true") {
+  app.set("trust proxy", 1);
+}
+
+const PROD_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  if (IS_PROD) {
+    res.setHeader("Content-Security-Policy", PROD_CSP);
+  }
+  next();
+});
+
+app.use(express.json({ limit: "16kb" }));
+
+function getAppTempDir(): string {
+  const dir = path.join(os.tmpdir(), "llm-host-checker");
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch {
+    return os.tmpdir();
+  }
+}
+
+const APP_TEMP_DIR = getAppTempDir();
+const TOP_MODELS_CACHE_FILE = path.join(APP_TEMP_DIR, "hf_top_models_cache_v2.json");
+
+// Rate Limiting & Analytics Persistent Store
+// On Vercel serverless, process.cwd() is read-only, so persist to a dedicated temp subdir.
+// Raw client IPs are NEVER persisted to disk; rate-limit buckets stay in memory keyed by HMAC-SHA256.
+const ANALYTICS_FILE = IS_SERVERLESS
+  ? path.join(APP_TEMP_DIR, "analytics.json")
+  : path.join(process.cwd(), "rate-limit-analytics.json");
+
+const KNOWN_ENDPOINTS = new Set([
+  "/api/top-models",
+  "/api/analyze-model",
+  "/api/analytics",
+  "/api/analytics/reset",
+  "/api/analytics/export"
+]);
+
+function normalizeEndpointBucket(endpoint: string): string {
+  const prefixed = endpoint.startsWith("/api") ? endpoint : `/api${endpoint.startsWith("/") ? "" : "/"}${endpoint}`;
+  return KNOWN_ENDPOINTS.has(prefixed) ? prefixed : "/api/other";
+}
+
+function getClientIp(req: express.Request): string {
+  const raw = req.ip || req.socket?.remoteAddress || "127.0.0.1";
+  return raw.replace(/^::ffff:/, "");
+}
+
+function hashClientIp(ip: string): string {
+  return crypto.createHmac("sha256", RATE_LIMIT_HMAC_KEY).update(ip).digest("hex").slice(0, 24);
+}
+
+function maskIp(ip: string): string {
+  const normalized = (ip || "").trim().replace(/^::ffff:/, "");
+  if (!normalized || normalized === "127.0.0.1" || normalized === "::1" || normalized === "local") {
+    return "local";
+  }
+  if (normalized.includes(".")) {
+    const parts = normalized.split(".");
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.x.x`;
+    }
+  }
+  if (normalized.includes(":")) {
+    const parts = normalized.split(":").filter(Boolean);
+    return `${parts.slice(0, 2).join(":") || "ip"}:****`;
+  }
+  return "masked";
+}
+
+function canMutateAnalytics(req: express.Request): boolean {
+  if (!ANALYTICS_ADMIN_TOKEN) {
+    return !IS_PROD;
+  }
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return false;
+  }
+  const provided = authHeader.slice(7).trim();
+  const expectedBuf = Buffer.from(ANALYTICS_ADMIN_TOKEN);
+  const providedBuf = Buffer.from(provided);
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+function escapeCsvCell(value: unknown): string {
+  let str = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
 
 interface RequestLog {
   id: string;
   timestamp: number;
   endpoint: string;
   ip: string;
-  tokensEstimated: number;
   status: number;
 }
 
 interface AnalyticsData {
   totalRequests: number;
-  totalTokensConsumed: number;
   requestsByEndpoint: Record<string, number>;
   requestLogs: RequestLog[];
-  ipRateLimits: Record<string, { count: number; windowStart: number }>;
+}
+
+interface RateLimitBucket {
+  count: number;
+  windowStart: number;
 }
 
 let analyticsStore: AnalyticsData = {
   totalRequests: 0,
-  totalTokensConsumed: 0,
   requestsByEndpoint: {},
-  requestLogs: [],
-  ipRateLimits: {}
+  requestLogs: []
 };
+
+// Keep rate-limit buckets strictly in memory keyed by HMAC-hashed IP (never written to disk)
+const ipRateLimits: Record<string, RateLimitBucket> = {};
+const analyticsReadRateLimits: Record<string, RateLimitBucket> = {};
 
 if (fs.existsSync(ANALYTICS_FILE)) {
   try {
     const raw = fs.readFileSync(ANALYTICS_FILE, "utf-8");
     const parsed = JSON.parse(raw);
-    analyticsStore = { ...analyticsStore, ...parsed };
+    const sanitizedEndpoints: Record<string, number> = {};
+    if (parsed && typeof parsed.requestsByEndpoint === "object" && parsed.requestsByEndpoint !== null) {
+      for (const [ep, count] of Object.entries(parsed.requestsByEndpoint)) {
+        if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+          const bucket = normalizeEndpointBucket(ep);
+          sanitizedEndpoints[bucket] = (sanitizedEndpoints[bucket] || 0) + count;
+        }
+      }
+    }
+    const sanitizedLogs: RequestLog[] = Array.isArray(parsed?.requestLogs)
+      ? parsed.requestLogs.slice(0, 50).map((log: any) => ({
+          id: typeof log?.id === "string" ? log.id : crypto.randomUUID(),
+          timestamp: typeof log?.timestamp === "number" && Number.isFinite(log.timestamp) ? log.timestamp : Date.now(),
+          endpoint: normalizeEndpointBucket(typeof log?.endpoint === "string" ? log.endpoint : "/api/other"),
+          ip: maskIp(typeof log?.ip === "string" ? log.ip : ""),
+          status: typeof log?.status === "number" && Number.isFinite(log.status) ? log.status : 200
+        }))
+      : [];
+    analyticsStore = {
+      totalRequests:
+        typeof parsed?.totalRequests === "number" && Number.isFinite(parsed.totalRequests) && parsed.totalRequests >= 0
+          ? parsed.totalRequests
+          : 0,
+      requestsByEndpoint: sanitizedEndpoints,
+      requestLogs: sanitizedLogs
+    };
   } catch (e) {
     console.warn("Could not read analytics file:", e);
   }
 }
 
-function saveAnalytics() {
+async function writeFileAtomicAsync(targetPath: string, content: string): Promise<void> {
+  const tempPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(ANALYTICS_FILE, JSON.stringify(analyticsStore, null, 2), "utf-8");
-  } catch (e) {
-    console.warn("Could not save analytics file:", e);
+    await fs.promises.writeFile(tempPath, content, "utf-8");
+    await fs.promises.rename(tempPath, targetPath);
+  } catch (err: any) {
+    await fs.promises.unlink(tempPath).catch(() => {});
+    if (err && (err.code === "EPERM" || err.code === "EBUSY")) {
+      await fs.promises.writeFile(targetPath, content, "utf-8");
+      return;
+    }
+    throw err;
   }
 }
 
+let saveAnalyticsTimer: NodeJS.Timeout | null = null;
+let analyticsWriteQueue: Promise<void> = Promise.resolve();
+
+function flushAnalyticsNow(): void {
+  const snapshot = JSON.stringify(analyticsStore, null, 2);
+  analyticsWriteQueue = analyticsWriteQueue
+    .then(() => writeFileAtomicAsync(ANALYTICS_FILE, snapshot))
+    .catch((e) => {
+      console.warn("Could not save analytics file:", e);
+    });
+}
+
+function scheduleSaveAnalytics(immediate = false): void {
+  if (immediate || IS_SERVERLESS) {
+    if (saveAnalyticsTimer) {
+      clearTimeout(saveAnalyticsTimer);
+      saveAnalyticsTimer = null;
+    }
+    flushAnalyticsNow();
+    return;
+  }
+  if (saveAnalyticsTimer) return;
+  saveAnalyticsTimer = setTimeout(() => {
+    saveAnalyticsTimer = null;
+    flushAnalyticsNow();
+  }, 1000);
+  saveAnalyticsTimer.unref?.();
+}
+
 const RATE_LIMIT_MAX_REQUESTS = 30; // max 30 requests per minute
+const ANALYTICS_RATE_LIMIT_MAX = 60; // max 60 analytics reads per minute
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 
-app.use("/api", (req, res, next) => {
-  if (req.path.startsWith("/analytics")) {
-    return next();
+function pruneExpiredBuckets(buckets: Record<string, RateLimitBucket>, now: number): void {
+  const keys = Object.keys(buckets);
+  if (keys.length <= 2000) return;
+  for (const key of keys) {
+    if (now - buckets[key].windowStart > RATE_LIMIT_WINDOW_MS * 2) {
+      delete buckets[key];
+    }
   }
+}
 
-  // Safely extract client IP from x-forwarded-for (first entry) or req.ip
-  const forwarded = req.headers["x-forwarded-for"];
-  const clientIp = typeof forwarded === "string" 
-    ? forwarded.split(",")[0].trim() 
-    : (req.ip || "127.0.0.1");
+function consumeRateLimit(
+  buckets: Record<string, RateLimitBucket>,
+  key: string,
+  maxRequests: number,
+  now: number
+): { allowed: boolean; retryAfterSec: number } {
+  pruneExpiredBuckets(buckets, now);
+  if (!buckets[key]) {
+    buckets[key] = { count: 0, windowStart: now };
+  }
+  const entry = buckets[key];
+  if (now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
+    entry.count = 0;
+    entry.windowStart = now;
+  }
+  entry.count++;
+  if (entry.count > maxRequests) {
+    const retryAfterSec = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - entry.windowStart)) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+app.use("/api", (req, res, next) => {
+  const clientIp = getClientIp(req);
+  const ipHash = hashClientIp(clientIp);
+  res.locals.clientIp = clientIp;
 
   const now = Date.now();
 
-  // Prevent memory leak by cleaning up expired rate limit entries if map gets too large
-  const rateLimitKeys = Object.keys(analyticsStore.ipRateLimits);
-  if (rateLimitKeys.length > 2000) {
-    for (const key of rateLimitKeys) {
-      if (now - analyticsStore.ipRateLimits[key].windowStart > RATE_LIMIT_WINDOW_MS * 2) {
-        delete analyticsStore.ipRateLimits[key];
-      }
+  // Separate read rate-limit bucket for analytics polling so viewing metrics doesn't consume API quota
+  // while still preventing unlimited polling DoS.
+  if (req.method === "GET" && req.path === "/analytics") {
+    const check = consumeRateLimit(analyticsReadRateLimits, ipHash, ANALYTICS_RATE_LIMIT_MAX, now);
+    if (!check.allowed) {
+      res.setHeader("Retry-After", check.retryAfterSec.toString());
+      return res.status(429).json({
+        error: "Rate limit exceeded for analytics polling. Please wait a moment.",
+        retryAfterSeconds: check.retryAfterSec
+      });
     }
+    return next();
   }
 
-  if (!analyticsStore.ipRateLimits[clientIp]) {
-    analyticsStore.ipRateLimits[clientIp] = { count: 0, windowStart: now };
-  }
-
-  const userLimit = analyticsStore.ipRateLimits[clientIp];
-  if (now - userLimit.windowStart > RATE_LIMIT_WINDOW_MS) {
-    userLimit.count = 0;
-    userLimit.windowStart = now;
-  }
-
-  userLimit.count++;
-  if (userLimit.count > RATE_LIMIT_MAX_REQUESTS) {
-    const retryAfterSec = Math.ceil((RATE_LIMIT_WINDOW_MS - (now - userLimit.windowStart)) / 1000);
-    
+  const check = consumeRateLimit(ipRateLimits, ipHash, RATE_LIMIT_MAX_REQUESTS, now);
+  if (!check.allowed) {
     analyticsStore.totalRequests++;
-    const endpoint = req.path;
+    const endpoint = normalizeEndpointBucket(req.path);
     analyticsStore.requestsByEndpoint[endpoint] = (analyticsStore.requestsByEndpoint[endpoint] || 0) + 1;
     analyticsStore.requestLogs.unshift({
-      id: Math.random().toString(36).substring(2, 9),
+      id: crypto.randomUUID(),
       timestamp: now,
       endpoint,
-      ip: clientIp,
-      tokensEstimated: 0,
+      ip: maskIp(clientIp),
       status: 429
     });
     if (analyticsStore.requestLogs.length > 50) analyticsStore.requestLogs.pop();
-    saveAnalytics();
+    scheduleSaveAnalytics();
 
-    res.setHeader("Retry-After", retryAfterSec.toString());
+    res.setHeader("Retry-After", check.retryAfterSec.toString());
     return res.status(429).json({
       error: "Rate limit exceeded (Max 30 requests per minute). Please wait a moment before sending another request.",
-      retryAfterSeconds: retryAfterSec
+      retryAfterSeconds: check.retryAfterSec
     });
   }
 
   next();
 });
 
-function recordApiUsage(endpoint: string, ip: string, inputString: string, outputString: string = "", status: number = 200) {
+function recordApiUsage(endpoint: string, ip: string, status: number = 200) {
   const now = Date.now();
-  const inputTokens = Math.ceil(inputString.length / 4);
-  const outputTokens = Math.ceil(outputString.length / 4);
-  const totalTokens = inputTokens + outputTokens;
+  const bucket = normalizeEndpointBucket(endpoint);
 
   analyticsStore.totalRequests++;
-  analyticsStore.totalTokensConsumed += totalTokens;
-  analyticsStore.requestsByEndpoint[endpoint] = (analyticsStore.requestsByEndpoint[endpoint] || 0) + 1;
+  analyticsStore.requestsByEndpoint[bucket] = (analyticsStore.requestsByEndpoint[bucket] || 0) + 1;
 
   analyticsStore.requestLogs.unshift({
-    id: Math.random().toString(36).substring(2, 9),
+    id: crypto.randomUUID(),
     timestamp: now,
-    endpoint,
-    ip,
-    tokensEstimated: totalTokens,
+    endpoint: bucket,
+    ip: maskIp(ip),
     status
   });
 
@@ -147,228 +333,195 @@ function recordApiUsage(endpoint: string, ip: string, inputString: string, outpu
     analyticsStore.requestLogs.pop();
   }
 
-  saveAnalytics();
+  scheduleSaveAnalytics();
 }
 
 app.get("/api/analytics", (req, res) => {
+  const canViewDetailedLogs = canMutateAnalytics(req);
   res.json({
     totalRequests: analyticsStore.totalRequests,
-    totalTokensConsumed: analyticsStore.totalTokensConsumed,
     requestsByEndpoint: analyticsStore.requestsByEndpoint,
-    requestLogs: analyticsStore.requestLogs,
+    requestLogs: canViewDetailedLogs
+      ? analyticsStore.requestLogs.map((log) => ({
+          ...log,
+          ip: maskIp(log.ip)
+        }))
+      : [],
+    logsRestricted: !canViewDetailedLogs,
     rateLimitMax: RATE_LIMIT_MAX_REQUESTS,
-    rateLimitWindowSeconds: RATE_LIMIT_WINDOW_MS / 1000
+    rateLimitWindowSeconds: RATE_LIMIT_WINDOW_MS / 1000,
+    adminActionsEnabled: !IS_PROD || Boolean(ANALYTICS_ADMIN_TOKEN),
+    requiresAdminToken: Boolean(ANALYTICS_ADMIN_TOKEN),
+    isEphemeralStorage: IS_SERVERLESS
   });
 });
 
 app.post("/api/analytics/reset", (req, res) => {
+  if (!canMutateAnalytics(req)) {
+    return res.status(403).json({
+      error: ANALYTICS_ADMIN_TOKEN
+        ? "Invalid or missing admin token for analytics reset."
+        : "Analytics reset is disabled in production without ANALYTICS_ADMIN_TOKEN."
+    });
+  }
+
+  // In-memory ipRateLimits and analyticsReadRateLimits remain intact so resetting metrics never bypasses limits.
   analyticsStore = {
     totalRequests: 0,
-    totalTokensConsumed: 0,
     requestsByEndpoint: {},
-    requestLogs: [],
-    ipRateLimits: {}
+    requestLogs: []
   };
-  saveAnalytics();
+  scheduleSaveAnalytics(true);
   res.json({ success: true, message: "Analytics reset successfully." });
 });
 
 app.get("/api/analytics/export", (req, res) => {
-  const headers = ["ID", "Timestamp", "ISO_Date", "Endpoint", "Client_IP", "Tokens_Estimated", "Status"];
+  if (!canMutateAnalytics(req)) {
+    return res.status(403).json({
+      error: ANALYTICS_ADMIN_TOKEN
+        ? "Invalid or missing admin token for CSV export."
+        : "Analytics CSV export is disabled in production without ANALYTICS_ADMIN_TOKEN."
+    });
+  }
+
+  const headers = ["ID", "Timestamp", "ISO_Date", "Endpoint", "Client_IP", "Status"];
   const rows = analyticsStore.requestLogs.map(log => [
-    log.id,
-    log.timestamp,
-    new Date(log.timestamp).toISOString(),
-    `"${log.endpoint}"`,
-    log.ip,
-    log.tokensEstimated,
-    log.status
+    escapeCsvCell(log.id),
+    escapeCsvCell(log.timestamp),
+    escapeCsvCell(new Date(log.timestamp).toISOString()),
+    escapeCsvCell(log.endpoint),
+    escapeCsvCell(maskIp(log.ip)),
+    escapeCsvCell(log.status)
   ]);
 
   const csvContent = [headers.join(","), ...rows.map(r => r.join(","))].join("\n");
 
-  res.setHeader("Content-Type", "text/csv");
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", "attachment; filename=api-audit-logs.csv");
   res.send(csvContent);
 });
 
-// Lazy initialization of Gemini client
-let ai: GoogleGenAI | null = null;
-function getGeminiClient(): GoogleGenAI {
-  if (!ai) {
-    const key = process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error("GEMINI_API_KEY environment variable is missing. Please set it in Settings > Secrets.");
-    }
-    ai = new GoogleGenAI({
-      apiKey: key,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
+function parseParameterCountNumber(paramsLabel: string): number {
+  const moe = paramsLabel.match(/^(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[Bb]$/);
+  if (moe) {
+    return parseFloat((parseInt(moe[1], 10) * parseFloat(moe[2])).toFixed(1));
   }
-  return ai;
+  const b = paramsLabel.match(/^(\d+(?:\.\d+)?)\s*[Bb]$/);
+  if (b) {
+    return parseFloat(b[1]);
+  }
+  const m = paramsLabel.match(/^(\d+(?:\.\d+)?)\s*[Mm]$/);
+  if (m) {
+    return parseFloat((parseFloat(m[1]) / 1000).toFixed(3));
+  }
+  return 7.0;
 }
 
-// API endpoint for hardware analysis chat & diagnostics
-app.post("/api/chat", async (req, res) => {
-  try {
-    const { systemSpecs, message, history = [] } = req.body;
-    const client = getGeminiClient();
-
-    const gpusList = systemSpecs.gpus && systemSpecs.gpus.length > 0
-      ? systemSpecs.gpus.map((g: any) => `- GPU Chip: ${g.name} (${g.vram} GB VRAM, Class: ${g.gpuClass}, Type: ${g.type}, ${g.isActive ? "Primary WebGL" : "Secondary"})`).join("\n")
-      : `- GPU Model: ${systemSpecs.gpu || "None / Integrated"}\n- GPU VRAM: ${systemSpecs.vram || 0} GB`;
-
-    // Create a rigorous system instruction matching the user's specific context
-    const specsSummary = systemSpecs 
-      ? `[User Hardware System Specifications]
-- Operating System: ${systemSpecs.os || "Unknown"}
-- CPU: ${systemSpecs.cpu || "Unknown"} (Cores: ${systemSpecs.cpuCores || "Unknown"})
-- System RAM: ${systemSpecs.ram || "Unknown"} GB
-${gpusList}
-- CPU Class: ${systemSpecs.cpuClass || "Standard"}`
-      : "No specifications entered yet.";
-
-    const systemInstruction = `You are a warm, beginner-friendly local AI Setup Companion (LLMFit Assistant) designed for non-technical people.
-Your task is to analyze the user's hardware specifications and explain in simple, encouraging, and easy-to-understand language if they can run AI models locally at home. Avoid complex technical jargon (like CUDA toolkit, tensor matrices, AVX2 compiles) unless explicitly asked, and explain concepts using everyday analogies (for example, comparing graphics cards/VRAM to the size of a kitchen table where the AI does its thinking, and system RAM to a nearby pantry).
-
-Below are the user's current hardware specifications:
-${specsSummary}
-
-Rules for your responses:
-1. Be encouraging, warm, and highly practical. Make local AI feel accessible to everyone!
-2. Explain concepts simply:
-   - **VRAM (Graphics Memory)**: Describe it as the AI's "immediate memory space." If a model fits here (Perfect Fit), it runs super fast because the AI has the model right on its desk.
-   - **System RAM**: Like a nearby shelf. If the model is too big for VRAM, the AI can split its thoughts to System RAM (Good/Marginal Fit). It works but takes longer to read back and forth.
-   - **Local AI Engines (Ollama/LM Studio)**: Compare them to clean offline music players, but for language models. Explain that they are very easy to install (just like installing any normal app like Spotify or Zoom), and once installed, you can run private AI models.
-3. Recommend models simply: focus on user intent (e.g. "for a simple chatbot", "for writing help") instead of dry model name codes, and guide them in 2-3 simple steps on where to click or what to type.
-4. Keep paragraphs short and friendly. Use bullet points and basic formatting to keep things clean. Avoid dry, sterile engineering reports.`;
-
-    // System instruction is passed in config
-    const response = await client.models.generateContent({
-      model: "gemini-flash-lite-latest",
-      contents: [
-        ...history.map((h: any) => ({
-          role: h.role === "user" ? "user" as const : "model" as const,
-          parts: [{ text: h.content }],
-        })),
-        { role: "user" as const, parts: [{ text: message }] }
-      ],
-      config: {
-        systemInstruction: systemInstruction,
-        temperature: 0.7,
-      },
-    });
-
-    const replyText = response.text || "";
-    recordApiUsage("/api/chat", req.ip || "127.0.0.1", message, replyText, 200);
-    res.json({ text: replyText });
-  } catch (error: any) {
-    console.error("Gemini API Error:", error);
-    recordApiUsage("/api/chat", req.ip || "127.0.0.1", req.body?.message || "", error.message || "", 500);
-    res.status(500).json({ error: error.message || "An error occurred with the AI Advisor." });
-  }
-});
-
-// API endpoint to analyze any custom model name dynamically
+// API endpoint to analyze any custom model name via free Hugging Face search + offline heuristics
 app.post("/api/analyze-model", async (req, res) => {
+  const clientIp = res.locals.clientIp || getClientIp(req);
+  const rawModelName = req.body?.modelName;
+  if (typeof rawModelName !== "string" || !rawModelName.trim()) {
+    return res.status(400).json({ error: "Please enter an AI model name." });
+  }
+  const modelName = rawModelName.trim();
+  if (modelName.length > 150) {
+    return res.status(400).json({ error: "Model name is too long (max 150 characters)." });
+  }
+
+  // 1. Try free public Hugging Face Hub search first (no API key required)
   try {
-    const { modelName } = req.body;
-    if (!modelName || !modelName.trim()) {
-      return res.status(400).json({ error: "Please enter an AI model name." });
-    }
-
-    const client = getGeminiClient();
-    
-    const prompt = `Analyze the following AI model name that a user wants to check: "${modelName.trim()}"
-Identify the characteristics of this model:
-1. Estimate its true parameter size in Billions (e.g. 7, 8, 1.5, 32, 70, 14, 3, 9, 27). Return this as a decimal number (e.g. 8.0, 1.5). Default to 7.0 if completely unclear.
-2. Identify the creator organization (e.g. Meta, Google, Microsoft, IBM, DeepSeek, Mistral, Alibaba, Cohere, Salesforce, AllenAI). Default to "Hugging Face" if unknown or obscure.
-3. Recommend the best standard quantization precision bits for running locally on standard user hardware. Usually, 4-bit is the optimal standard. Let's return 4 for 4-bit, 8 for 8-bit, or 16 for unquantized.
-4. Select the best category / useCase, which must be exactly one of: "General", "Reasoning", "Coding", "Lightweight".
-5. Write a warm, encouraging, non-technical sentence in everyday English explaining what this model is best suited for and what makes it interesting. Keep it simple and free of jargon.
-6. Provide the simplified Ollama run command identifier (e.g. "ollama run llama3:8b", "ollama run gemma2:9b", "ollama run deepseek-r1:1.5b", "ollama run qwen2.5:7b").
-
-You MUST return the response strictly as a JSON object matching this schema:
-{
-  "name": "Properly formatted name (e.g. Gemma 2 9B)",
-  "creator": "Name of Creator",
-  "parameterSize": 8.0,
-  "quantBits": 4,
-  "useCase": "General",
-  "explanation": "Brief easy-to-understand sentence.",
-  "popularCommand": "ollama run command"
-}
-Do not wrap the JSON object inside markdown backticks or any other text. Return ONLY the raw JSON string.`;
-
-    const response = await client.models.generateContent({
-      model: "gemini-flash-lite-latest",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.1,
-      },
+    const hfUrl = `https://huggingface.co/api/models?search=${encodeURIComponent(modelName)}&limit=8&sort=downloads&direction=-1`;
+    const hfRes = await fetch(hfUrl, {
+      headers: { "User-Agent": "LLMHostChecker-AIAgent/1.0" },
+      signal: AbortSignal.timeout(5000)
     });
 
-    const textResult = response.text ? response.text.trim() : "";
-    const parsed = JSON.parse(textResult);
-    recordApiUsage("/api/analyze-model", req.ip || "127.0.0.1", prompt, textResult, 200);
-    res.json(parsed);
-  } catch (error: any) {
-    console.error("Dynamic model analysis API Error:", error);
-    
-    // Fallback heuristic parsing in case of network issues or missing keys
-    const rawName = req.body.modelName || "Custom Model";
-    let estSize = 7.0;
-    
-    // Try to extract parameter size (e.g., 8B, 1.5b, 70B, 3B, 9b)
-    const sizeMatch = rawName.match(/(\d+(?:\.\d+)?)\s*[Bb]/);
-    if (sizeMatch) {
-      estSize = parseFloat(sizeMatch[1]);
-    } else {
-      // Heuristic fallback words
-      if (rawName.toLowerCase().includes("mini") || rawName.toLowerCase().includes("small")) {
-        estSize = 3.0;
-      } else if (rawName.toLowerCase().includes("large") || rawName.toLowerCase().includes("70")) {
-        estSize = 70.0;
+    if (hfRes.ok) {
+      const results = await hfRes.json().catch(() => []);
+      if (Array.isArray(results)) {
+        for (const candidate of results) {
+          const parsed = parseHuggingFaceModel(candidate);
+          if (parsed) {
+            const parameterSize = parseParameterCountNumber(parsed.parameters);
+            recordApiUsage("/api/analyze-model", clientIp, 200);
+            return res.json({
+              name: parsed.name,
+              creator: parsed.creator,
+              parameterSize,
+              quantBits: 4,
+              useCase: parsed.useCase,
+              explanation: `Matched on Hugging Face (${parsed.id}). ${parsed.description}`,
+              popularCommand: parsed.popularCommand,
+              source: "huggingface"
+            });
+          }
+        }
       }
     }
+  } catch (err) {
+    console.warn("Hugging Face model search unavailable, falling back to heuristics:", err);
+  }
 
-    let creator = "Hugging Face";
-    if (rawName.toLowerCase().includes("llama")) creator = "Meta";
-    else if (rawName.toLowerCase().includes("gemma")) creator = "Google";
-    else if (rawName.toLowerCase().includes("qwen")) creator = "Alibaba";
-    else if (rawName.toLowerCase().includes("deepseek")) creator = "DeepSeek";
-    else if (rawName.toLowerCase().includes("phi")) creator = "Microsoft";
-    else if (rawName.toLowerCase().includes("mistral")) creator = "Mistral";
+  // 2. Free offline heuristic parser fallback
+  const lower = modelName.toLowerCase();
+  let estSize = 7.0;
+  const moeMatch = modelName.match(/\b(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[Bb]\b/);
+  const bMatch = modelName.match(/(\d+(?:\.\d+)?)\s*[Bb]\b/);
+  const mMatch = modelName.match(/(\d+(?:\.\d+)?)\s*[Mm]\b/);
 
-    let useCase = "General";
-    if (rawName.toLowerCase().includes("coder") || rawName.toLowerCase().includes("coding") || rawName.toLowerCase().includes("code")) {
-      useCase = "Coding";
-    } else if (rawName.toLowerCase().includes("r1") || rawName.toLowerCase().includes("reason") || rawName.toLowerCase().includes("math")) {
-      useCase = "Reasoning";
-    } else if (estSize <= 3.0) {
-      useCase = "Lightweight";
-    }
+  if (moeMatch) {
+    estSize = parseFloat((parseInt(moeMatch[1], 10) * parseFloat(moeMatch[2])).toFixed(1));
+  } else if (bMatch) {
+    estSize = parseFloat(bMatch[1]);
+  } else if (mMatch) {
+    estSize = parseFloat((parseFloat(mMatch[1]) / 1000).toFixed(3));
+  } else if (lower.includes("mini") || lower.includes("small")) {
+    estSize = 3.0;
+  } else if (lower.includes("large") || lower.includes("70")) {
+    estSize = 70.0;
+  }
 
-    const commandSafeName = rawName.toLowerCase()
+  let creator = "Hugging Face";
+  if (lower.includes("llama")) creator = "Meta AI";
+  else if (lower.includes("gemma")) creator = "Google";
+  else if (lower.includes("qwen")) creator = "Alibaba Cloud";
+  else if (lower.includes("deepseek")) creator = "DeepSeek";
+  else if (lower.includes("phi")) creator = "Microsoft";
+  else if (lower.includes("mistral")) creator = "Mistral AI";
+  else if (lower.includes("granite")) creator = "IBM";
+  else if (lower.includes("nemotron")) creator = "NVIDIA";
+
+  let useCase = "General";
+  if (lower.includes("coder") || lower.includes("coding") || lower.includes("code")) {
+    useCase = "Coding";
+  } else if (lower.includes("r1") || lower.includes("reason") || lower.includes("math")) {
+    useCase = "Reasoning";
+  } else if (lower.includes("vision") || lower.includes("vlm") || lower.includes("multimodal") || lower.includes("gemma 4") || lower.includes("gemma4")) {
+    useCase = "Multimodal";
+  } else if (estSize <= 4.0) {
+    useCase = "Lightweight";
+  }
+
+  const commandSafeName =
+    lower
       .replace(/[^a-z0-9\s-]/g, "")
       .trim()
-      .replace(/\s+/g, "-");
+      .replace(/\s+/g, "-")
+      .replace(/^-+/, "")
+      .slice(0, 64) || "custom-model";
 
-    res.json({
-      name: rawName,
-      creator: creator,
-      parameterSize: estSize,
-      quantBits: 4,
-      useCase: useCase,
-      explanation: `Analyzed automatically using our local offline compatibility heuristics. Designed for ${useCase.toLowerCase()} tasks.`,
-      popularCommand: `ollama run ${commandSafeName}:${estSize}b`
-    });
-  }
+  recordApiUsage("/api/analyze-model", clientIp, 200);
+  res.json({
+    name: modelName,
+    creator,
+    parameterSize: estSize,
+    quantBits: 4,
+    useCase,
+    explanation: `Estimated using local offline compatibility heuristics (no Hugging Face exact match found). Best suited for ${useCase.toLowerCase()} tasks.`,
+    popularCommand: `ollama run ${commandSafeName}:${estSize}b`,
+    source: "heuristic"
+  });
 });
 
 // Hardcoded fallback list in case Hugging Face is completely down / rate limited / offline
@@ -378,12 +531,12 @@ const FALLBACK_MODELS = [
     name: "Google Gemma 4 26B Instruct",
     creator: "Google",
     parameters: "26B",
-    type: "General",
+    type: "Multimodal",
     description: "Google's latest flagship model in the Gemma 4 family. Leverages advanced group-query attention and highly optimized quantization to deliver extremely high-quality agentic workflows, math, and code generation.",
     popularCommand: "ollama run gemma4:26b",
     ollamaName: "gemma4:26b",
     lastUpdated: "2026-06",
-    useCase: "General",
+    useCase: "Multimodal",
     formats: [
       { quant: "Q4_K_M", name: "4-bit Quantized (Recommended)", fileSizeGb: 14.6, vramRequiredGb: 16.5, ramRequiredGb: 24.0, qualityScore: 94 },
       { quant: "Q8_0", name: "8-bit Quantized (High Quality)", fileSizeGb: 26.0, vramRequiredGb: 28.5, ramRequiredGb: 32.0, qualityScore: 98 }
@@ -394,12 +547,12 @@ const FALLBACK_MODELS = [
     name: "Google Gemma 4 12B Instruct",
     creator: "Google",
     parameters: "12B",
-    type: "General",
+    type: "Multimodal",
     description: "An incredibly versatile mid-sized flagship within the Gemma 4 series. Delivering strong reasoning performance that punches far above its weight class while keeping memory usage accessible.",
     popularCommand: "ollama run gemma4:12b",
     ollamaName: "gemma4:12b",
     lastUpdated: "2026-06",
-    useCase: "General",
+    useCase: "Multimodal",
     formats: [
       { quant: "Q4_K_M", name: "4-bit Quantized (Snappy)", fileSizeGb: 7.4, vramRequiredGb: 9.0, ramRequiredGb: 12.0, qualityScore: 91 },
       { quant: "Q8_0", name: "8-bit Quantized (Ultra Detail)", fileSizeGb: 12.5, vramRequiredGb: 14.5, ramRequiredGb: 16.0, qualityScore: 98 }
@@ -439,9 +592,20 @@ const FALLBACK_MODELS = [
   }
 ];
 
+const SAFE_HF_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function sanitizeHfModelId(id: unknown): string | null {
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim();
+  if (!SAFE_HF_ID_REGEX.test(trimmed) || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+}
+
 // Robust Hugging Face single-model converter
 function parseHuggingFaceModel(hfModel: any): any {
-  const fullId = hfModel.id;
+  const fullId = sanitizeHfModelId(hfModel?.id);
   if (!fullId) return null;
 
   const parts = fullId.split("/");
@@ -478,38 +642,44 @@ function parseHuggingFaceModel(hfModel: any): any {
     creator = rawCreator.split(/[-_]/).map((w: string) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
   }
 
-  // Robust parameter size detection from model ID
-  let parameters = "7B";
-  let parameterSizeNum = 7.0;
+  // Robust parameter size detection from model ID (avoid mistaking version numbers for params)
+  let parameters = "";
+  let parameterSizeNum = 0;
 
   const cleanName = rawName.replace(/[-_]/g, " ");
+  const cleanLower = cleanName.toLowerCase();
+  const moeMatch = cleanName.match(/\b(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[Bb]\b/);
   const bMatch = cleanName.match(/(\d+(?:\.\d+)?)\s*[Bb]\b/);
   const mMatch = cleanName.match(/(\d+(?:\.\d+)?)\s*[Mm]\b/);
 
-  if (bMatch) {
+  if (moeMatch) {
+    const experts = parseInt(moeMatch[1], 10);
+    const expertSize = parseFloat(moeMatch[2]);
+    parameterSizeNum = parseFloat((experts * expertSize).toFixed(1));
+    parameters = `${moeMatch[1]}x${expertSize}B`;
+  } else if (bMatch) {
     parameterSizeNum = parseFloat(bMatch[1]);
     parameters = `${parameterSizeNum}B`;
   } else if (mMatch) {
     const mSize = parseFloat(mMatch[1]);
     parameterSizeNum = parseFloat((mSize / 1000).toFixed(3));
     parameters = `${mSize}M`;
+  } else if (cleanLower.includes("gpt2")) {
+    parameterSizeNum = 0.55;
+    parameters = "550M";
+  } else if (cleanLower.includes("phi 3 mini")) {
+    parameterSizeNum = 3.8;
+    parameters = "3.8B";
+  } else if (cleanLower.includes("gemma 4 e2b") || cleanLower.includes("gemma4 e2b")) {
+    parameterSizeNum = 4.6;
+    parameters = "4.6B";
   } else {
-    if (cleanName.toLowerCase().includes("gpt2")) {
-      parameterSizeNum = 0.55;
-      parameters = "550M";
-    } else if (cleanName.toLowerCase().includes("phi 3 mini") || cleanName.toLowerCase().includes("phi-3-mini")) {
-      parameterSizeNum = 3.8;
-      parameters = "3.8B";
-    } else {
-      const numMatch = cleanName.match(/\b(\d+)\b/);
-      if (numMatch) {
-        const potentialSize = parseInt(numMatch[1], 10);
-        if (potentialSize >= 1 && potentialSize <= 120) {
-          parameterSizeNum = potentialSize;
-          parameters = `${potentialSize}B`;
-        }
-      }
-    }
+    // Skip repos with no reliable parameter size rather than guessing from version numbers
+    return null;
+  }
+
+  if (!Number.isFinite(parameterSizeNum) || parameterSizeNum <= 0) {
+    return null;
   }
 
   // Categories/Use Cases
@@ -546,7 +716,7 @@ function parseHuggingFaceModel(hfModel: any): any {
   // Format clean display name
   const cleanDisplayName = rawName
     .replace(/[-_]/g, " ")
-    .replace(/\b([a-z])/g, (_, g) => g.toUpperCase());
+    .replace(/\b([a-z])/g, (_: string, g: string) => g.toUpperCase());
 
   // Generate description based on trending score or downloads
   let trendingText = hfModel.trendingScore ? `highly trending with a community velocity score of ${Math.round(hfModel.trendingScore)}` : `actively trending in the open-source community`;
@@ -562,14 +732,27 @@ function parseHuggingFaceModel(hfModel: any): any {
     description = `Miniature, ultra-fast model perfect for on-device execution, lighter hardware, or integrated contexts, ${trendingText}.`;
   }
 
-  let ollamaBase = rawName.toLowerCase()
-    .replace(/-instruct.*/, "")
-    .replace(/-it$/, "")
-    .replace(/-chat.*/, "")
-    .replace(/[^a-z0-9]/g, "");
+  const knownOllamaFamilies: Array<[RegExp, string]> = [
+    [/\bllama[-_\s]?3\.2\b/i, "llama3.2"],
+    [/\bllama[-_\s]?3\.1\b/i, "llama3.1"],
+    [/\bllama[-_\s]?3\b/i, "llama3"],
+    [/\bgemma[-_\s]?4\b/i, "gemma4"],
+    [/\bgemma[-_\s]?3\b/i, "gemma3"],
+    [/\bgemma[-_\s]?2\b/i, "gemma2"],
+    [/\bqwen[-_\s]?2\.5[-_\s]?coder\b/i, "qwen2.5-coder"],
+    [/\bqwen[-_\s]?2\.5\b/i, "qwen2.5"],
+    [/\bqwen[-_\s]?3\b/i, "qwen3"],
+    [/\bdeepseek[-_\s]?r1\b/i, "deepseek-r1"],
+    [/\bmistral\b/i, "mistral"],
+    [/\bphi[-_\s]?4\b/i, "phi4"],
+    [/\bphi[-_\s]?3\b/i, "phi3"]
+  ];
 
-  let ollamaName = `${ollamaBase}:${parameters.toLowerCase()}`;
-  let popularCommand = `ollama run ${ollamaName}`;
+  const matchedFamily = knownOllamaFamilies.find(([pattern]) => pattern.test(rawName));
+  const ollamaName = matchedFamily
+    ? `${matchedFamily[1]}:${parameters.toLowerCase()}`
+    : `hf.co/${fullId}`;
+  const popularCommand = `ollama run ${ollamaName}`;
 
   // Formats definition mimicking local specs
   const formats: any[] = [];
@@ -627,15 +810,100 @@ function parseHuggingFaceModel(hfModel: any): any {
   };
 }
 
+let inFlightTopModelsFetch: Promise<{ source: string; lastUpdated: number; models: any[] }> | null = null;
+
+async function fetchLiveTopModels(): Promise<{ source: string; lastUpdated: number; models: any[] }> {
+  console.log("Fetching live top trending text and multimodal models from Hugging Face...");
+  const [tgRes, imgRes] = await Promise.all([
+    fetch("https://huggingface.co/api/models?limit=100&sort=trendingScore&direction=-1&filter=text-generation", {
+      headers: { "User-Agent": "LLMHostChecker-AIAgent/1.0" },
+      signal: AbortSignal.timeout(8000)
+    }),
+    fetch("https://huggingface.co/api/models?limit=100&sort=trendingScore&direction=-1&filter=image-text-to-text", {
+      headers: { "User-Agent": "LLMHostChecker-AIAgent/1.0" },
+      signal: AbortSignal.timeout(8000)
+    })
+  ]).catch((err) => {
+    throw new Error(`Failed to execute parallel fetch to Hugging Face API: ${err.message}`);
+  });
+
+  let combinedList: any[] = [];
+
+  if (tgRes && tgRes.ok) {
+    const tgList = await tgRes.json().catch(() => []);
+    if (Array.isArray(tgList)) combinedList.push(...tgList);
+  } else if (tgRes) {
+    console.warn(`Text-generation fetch returned status ${tgRes.status}`);
+  }
+
+  if (imgRes && imgRes.ok) {
+    const imgList = await imgRes.json().catch(() => []);
+    if (Array.isArray(imgList)) combinedList.push(...imgList);
+  } else if (imgRes) {
+    console.warn(`Image-text-to-text fetch returned status ${imgRes.status}`);
+  }
+
+  if (combinedList.length === 0) {
+    throw new Error("Hugging Face API queries returned empty results or failed");
+  }
+
+  // Deduplicate by ID prioritizing higher trending score or downloads
+  const uniqueMap = new Map();
+  for (const model of combinedList) {
+    if (model && model.id) {
+      const existing = uniqueMap.get(model.id);
+      const score = model.trendingScore || model.downloads || 0;
+      const existingScore = existing ? existing.trendingScore || existing.downloads || 0 : -1;
+      if (!existing || score > existingScore) {
+        uniqueMap.set(model.id, model);
+      }
+    }
+  }
+
+  const sortedList = Array.from(uniqueMap.values()).sort((a: any, b: any) => {
+    const scoreA = a.trendingScore || a.downloads || 0;
+    const scoreB = b.trendingScore || b.downloads || 0;
+    return scoreB - scoreA;
+  });
+
+  // Map models and filter nulls
+  const mapped: any[] = sortedList
+    .map((m) => parseHuggingFaceModel(m))
+    .filter((m) => m !== null && m.formats && m.formats.length > 0);
+
+  // Filter down to the best 50 items (e.g. valid parameter weights etc.)
+  const top50 = mapped.slice(0, 50);
+
+  if (top50.length === 0) {
+    throw new Error("No Hugging Face models could be successfully parsed");
+  }
+
+  const cacheData = {
+    lastUpdatedTime: Date.now(),
+    models: top50
+  };
+  try {
+    await writeFileAtomicAsync(TOP_MODELS_CACHE_FILE, JSON.stringify(cacheData, null, 2));
+  } catch (e) {
+    console.warn("Could not write cache file to disk:", e);
+  }
+
+  return {
+    source: "live",
+    lastUpdated: cacheData.lastUpdatedTime,
+    models: top50
+  };
+}
+
 // RESTful endpoint with 7-day disk cache for automatic weekly updates
 app.get("/api/top-models", async (req, res) => {
-  const cachePath = path.join(os.tmpdir(), "hf_top_models_cache.json");
+  recordApiUsage("/api/top-models", res.locals.clientIp || getClientIp(req), 200);
   const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
   let useCache = false;
-  if (fs.existsSync(cachePath)) {
+  if (fs.existsSync(TOP_MODELS_CACHE_FILE)) {
     try {
-      const stats = fs.statSync(cachePath);
+      const stats = fs.statSync(TOP_MODELS_CACHE_FILE);
       const age = Date.now() - stats.mtimeMs;
       if (age < ONE_WEEK_MS) {
         useCache = true;
@@ -647,7 +915,7 @@ app.get("/api/top-models", async (req, res) => {
 
   if (useCache) {
     try {
-      const cacheRaw = fs.readFileSync(cachePath, "utf-8");
+      const cacheRaw = fs.readFileSync(TOP_MODELS_CACHE_FILE, "utf-8");
       const cacheObj = JSON.parse(cacheRaw);
       if (cacheObj && Array.isArray(cacheObj.models) && cacheObj.models.length > 0) {
         const top50 = cacheObj.models.slice(0, 50);
@@ -662,95 +930,22 @@ app.get("/api/top-models", async (req, res) => {
     }
   }
 
-  // Query live HF API
+  // Query live HF API with single-flight deduplication
   try {
-    console.log("Fetching live top trending text and multimodal models from Hugging Face...");
-    const [tgRes, imgRes] = await Promise.all([
-      fetch("https://huggingface.co/api/models?limit=100&sort=trendingScore&direction=-1&filter=text-generation", {
-        headers: { "User-Agent": "LLMFit-Matrix-AIAgent/1.0" }
-      }),
-      fetch("https://huggingface.co/api/models?limit=100&sort=trendingScore&direction=-1&filter=image-text-to-text", {
-        headers: { "User-Agent": "LLMFit-Matrix-AIAgent/1.0" }
-      })
-    ]).catch(err => {
-      throw new Error(`Failed to execute parallel fetch to Hugging Face API: ${err.message}`);
-    });
-    
-    let combinedList: any[] = [];
-
-    if (tgRes && tgRes.ok) {
-      const tgList = await tgRes.json().catch(() => []);
-      if (Array.isArray(tgList)) combinedList.push(...tgList);
-    } else if (tgRes) {
-      console.warn(`Text-generation fetch returned status ${tgRes.status}`);
+    if (!inFlightTopModelsFetch) {
+      inFlightTopModelsFetch = fetchLiveTopModels().finally(() => {
+        inFlightTopModelsFetch = null;
+      });
     }
-
-    if (imgRes && imgRes.ok) {
-      const imgList = await imgRes.json().catch(() => []);
-      if (Array.isArray(imgList)) combinedList.push(...imgList);
-    } else if (imgRes) {
-      console.warn(`Image-text-to-text fetch returned status ${imgRes.status}`);
-    }
-
-    if (combinedList.length === 0) {
-      throw new Error("Hugging Face API queries returned empty results or failed");
-    }
-
-    // Deduplicate by ID prioritizing higher trending score or downloads
-    const uniqueMap = new Map();
-    for (const model of combinedList) {
-      if (model && model.id) {
-        const existing = uniqueMap.get(model.id);
-        const score = model.trendingScore || model.downloads || 0;
-        const existingScore = existing ? (existing.trendingScore || existing.downloads || 0) : -1;
-        if (!existing || score > existingScore) {
-          uniqueMap.set(model.id, model);
-        }
-      }
-    }
-
-    const sortedList = Array.from(uniqueMap.values()).sort((a: any, b: any) => {
-      const scoreA = a.trendingScore || a.downloads || 0;
-      const scoreB = b.trendingScore || b.downloads || 0;
-      return scoreB - scoreA;
-    });
-
-    // Map models and filter nulls
-    const mapped: any[] = sortedList
-      .map(m => parseHuggingFaceModel(m))
-      .filter(m => m !== null && m.formats && m.formats.length > 0);
-
-    // Filter down to the best 50 items (e.g. valid parameter weights etc.)
-    const top50 = mapped.slice(0, 50);
-
-    if (top50.length === 0) {
-      throw new Error("No Hugging Face models could be successfully parsed");
-    }
-
-    // Save cache
-    const cacheData = {
-      lastUpdatedTime: Date.now(),
-      models: top50
-    };
-    try {
-      fs.writeFileSync(cachePath, JSON.stringify(cacheData, null, 2), "utf-8");
-    } catch (e) {
-      console.warn("Could not write cache file to disk:", e);
-    }
-
-    return res.json({
-      source: "live",
-      lastUpdated: cacheData.lastUpdatedTime,
-      models: top50
-    });
-
+    const payload = await inFlightTopModelsFetch;
+    return res.json(payload);
   } catch (error: any) {
     console.error("Hugging Face live fetch error:", error);
-    
+
     // In case of error (e.g. rate-limit/offline), return existing cache (even if old) OR fallback array!
-    if (fs.existsSync(cachePath)) {
+    if (fs.existsSync(TOP_MODELS_CACHE_FILE)) {
       try {
-        const cacheRaw = fs.readFileSync(cachePath, "utf-8");
+        const cacheRaw = fs.readFileSync(TOP_MODELS_CACHE_FILE, "utf-8");
         const cacheObj = JSON.parse(cacheRaw);
         const top50 = (cacheObj.models || []).slice(0, 50);
         return res.json({
@@ -770,9 +965,26 @@ app.get("/api/top-models", async (req, res) => {
   }
 });
 
+// JSON error handler for malformed/oversized payloads and unexpected server errors
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err && typeof err === "object") {
+    const errObj = err as { type?: string; status?: number; statusCode?: number };
+    const status = errObj.status || errObj.statusCode;
+    if (errObj.type === "entity.too.large" || status === 413) {
+      return res.status(413).json({ error: "Request payload too large (max 16 KB)." });
+    }
+    if (err instanceof SyntaxError && status === 400) {
+      return res.status(400).json({ error: "Invalid JSON payload." });
+    }
+  }
+  console.error("Unhandled server error:", err);
+  return res.status(500).json({ error: "Internal server error." });
+});
+
 // Serve Vite in development, static in production
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

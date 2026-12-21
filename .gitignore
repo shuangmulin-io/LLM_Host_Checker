@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+rate-limit-analytics.json
+*.bak
+Editor - */

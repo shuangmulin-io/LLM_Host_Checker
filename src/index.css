@@ -1,4 +1,61 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in {
+    animation: none;
+  }
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgb(2 6 23 / 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.matrix-scroll-region {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px auto 540px;
+  overscroll-behavior-y: contain;
+}
+
+@supports not (content-visibility: auto) {
+  .matrix-scroll-region {
+    contain: layout style paint;
+  }
+}
 
 html {
   font-size: 100%; /* Compact font base size for small mobile screens to prevent overflow and text-clipping */
@@ -88,7 +145,7 @@ input[type="number"] {
     font-size: 0.8rem;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: #94a3b8;
+    color: var(--text-secondary);
     font-weight: 600;
   }
   .data-cell {
